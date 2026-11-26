@@ -139,6 +139,7 @@ async def _eli5(content):
             headers=_ELI5_HEADERS,
             json={
                 "model": _ELI5_MODEL,
+                "reasoning_effort": "low",
                 "messages": [
                     {
                         "role": "system",
