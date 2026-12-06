@@ -138,6 +138,73 @@ def _decode_image_from_data_url(str) -> tuple[str, io.BytesIO] | None:
     image = io.BytesIO(base64.b64decode(b64_data))
     return (mime_type, image)
 
+async def _stream_completion(
+    llm: openai.AsyncOpenAI,
+    *,
+    model: str,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+) -> dict:
+    kwargs = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+    }
+    if tools:
+        kwargs["tools"] = tools
+    stream = await llm.chat.completions.create(**kwargs)
+
+    content_parts: list[str] = []
+    tool_calls_by_index: dict[int, dict] = {}
+    saw_first_reasoning_token = saw_first_content_token = False
+
+    async for chunk in stream:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+
+        reasoning = getattr(delta, "reasoning_content", None)
+        if reasoning and not saw_first_reasoning_token:
+            print("Receiving reasoning tokens...", file=sys.stderr)
+            saw_first_reasoning_token = True
+
+        if delta.content:
+            if not saw_first_content_token:
+                print("Receiving content tokens...", file=sys.stderr)
+                saw_first_content_token = True
+            content_parts.append(delta.content)
+
+        if delta.tool_calls:
+            for tc in delta.tool_calls:
+                entry = tool_calls_by_index.setdefault(
+                    tc.index,
+                    {
+                        "id": "",
+                        "type": "function",
+                        "function": {
+                            "name": "",
+                            "arguments": "",
+                        },
+                    },
+                )
+                if tc.id:
+                    entry["id"] = tc.id
+                if tc.function:
+                    if tc.function.name:
+                        entry["function"]["name"] += tc.function.name
+                    if tc.function.arguments:
+                        entry["function"]["arguments"] += tc.function.arguments
+
+    message: dict = {
+        "role": "assistant",
+        "content": "".join(content_parts) or None,
+    }
+    if tool_calls_by_index:
+        message["tool_calls"] = [
+            tool_calls_by_index[i] for i in sorted(tool_calls_by_index)
+        ]
+    return message
+
 async def _call_llm(
     url: str, model: str, api_key: str,
     system_prompt: str, prompt: str, images: list[io.BytesIO],
@@ -218,48 +285,47 @@ async def _call_llm(
                 encoded_image = _encode_image_as_data_url(image)
                 if encoded_image is not None:
                     encoded_images.append({
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": encoded_image,
-                                    "detail": "high",
-                                },
-                            },
-                        ],
+                        "type": "image_url",
+                        "image_url": {
+                            "url": encoded_image,
+                            "detail": "high",
+                        },
                     })
             # The harness uploads tool-produced images with the reply, so say so;
             # otherwise the model keeps hunting for a way to "present" the image.
-            system_text = system_prompt + (
-                "\n\nAny image returned by a tool is attached to your reply automatically,"
-                " so a brief caption is all the user needs. Do not try to render, upload,"
-                " convert, or link the image yourself."
-                if tools else ""
-            )
+            """
+            if tools:
+                system_prompt += ' '.join((
+                    "\n\nAny image returned by a tool is attached to your reply automatically,",
+                    "so a brief caption is all the user needs. Do not try to render, upload,",
+                    "convert, or link the image yourself.",
+                ))
+            """
             messages = [
                 {
                     "role": "system",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": system_text,
-                        }
-                    ],
+                    "content": system_prompt,
                 },
-                {
+            ]
+
+            if len(images) != len(encoded_images):
+                prompt += f"\n\nNote that {len(images) - len(encoded_images)} images failed to attach"
+            if encoded_images:
+                messages.append({
                     "role": "user",
                     "content": [
                         {
                             "type": "text",
-                            "text": (prompt +
-                                     (f"\n\nNote that {len(images) - len(encoded_images)} images failed to attach" if len(images) != len(encoded_images) else "")
-                            ),
+                            "text": prompt,
                         },
+                        *encoded_images,
                     ],
-                },
-            ]
-            messages.extend(encoded_images)
+                })
+            else:
+                messages.append({
+                    "role": "user",
+                    "content": prompt,
+                })
 
             output_image = None
 
@@ -268,21 +334,20 @@ async def _call_llm(
             for i in range(max_turns):
                 print(f"Beginning LLM turn {i + 1} of {max_turns}...")
 
-                response = await llm.chat.completions.create(
+                assistant_msg = await _stream_completion(
+                    llm,
                     model=model,
                     messages=messages,
                     tools=tools,
                 )
-
-                assistant_msg = response.choices[0].message
                 messages.append(assistant_msg)
 
-                if not assistant_msg.tool_calls: #no remaining tool-call requests; treat this as the response
+                if not assistant_msg.get("tool_calls"):
                     print("LLM finished early", file=sys.stderr)
-                    return (assistant_msg.content or "<empty response>", output_image)
+                    return (assistant_msg["content"] or "<empty response>", output_image)
 
-                for tool_call in assistant_msg.tool_calls:
-                    exposed_name = tool_call.function.name
+                for tool_call in assistant_msg["tool_calls"]:
+                    exposed_name = tool_call["function"]["name"]
                     text_parts = []
                     image_blocks = []
 
@@ -291,7 +356,7 @@ async def _call_llm(
                         text_parts.append(f"Tool {exposed_name} is unavailable: {cached_failure}")
                     else:
                         try:
-                            tool_args = json.loads(tool_call.function.arguments)
+                            tool_args = json.loads(tool_call["function"]["arguments"] or "{}")
                             (session, original_name) = tools_by_session[exposed_name]
                             print(f"Calling MCP tool {exposed_name} with {tool_args}...", file=sys.stderr)
                             result = await session.call_tool(original_name, arguments=tool_args)
@@ -319,7 +384,7 @@ async def _call_llm(
 
                     messages.append({
                         "role": "tool",
-                        "tool_call_id": tool_call.id,
+                        "tool_call_id": tool_call["id"],
                         "content": "\n".join(text_parts) or "Tool completed successfully with no output.",
                     })
                     if image_blocks:
@@ -334,16 +399,16 @@ async def _call_llm(
                 if output_image is not None:
                     # An image result is self-answering: it is uploaded with this
                     # reply, so the exchange is complete here.
-                    return (assistant_msg.content or "Here's your image.", output_image)
+                    return (assistant_msg["content"] or "Here's your image.", output_image)
 
-            final_response = await llm.chat.completions.create(
+            final_response = await _stream_completion(
+                llm,
                 model=model,
                 messages=messages,
-                tools=tools,
-                tool_choice="none",
+                tools=None,
             )
             print("LLM forced to generate response", file=sys.stderr)
-            return (final_response.choices[0].message.content or "<empty response>", output_image)
+            return (final_response["content"] or "<empty response>", output_image)
 
         except Exception:
             print("AsyncExitStack unwound with an error:", file=sys.stderr)
