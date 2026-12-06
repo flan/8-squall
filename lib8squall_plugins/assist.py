@@ -1,13 +1,26 @@
 # -*- coding: utf-8 -*-
+import base64
+from contextlib import AsyncExitStack
 import io
 import json
+import math
 import re
+import sys
+import traceback
+
+from mcp import ClientSession, StdioServerParameters
+import httpx2
+from mcp.client.stdio import stdio_client
+from mcp.client.sse import sse_client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.types import TextContent, ImageContent
+from openai import AsyncOpenAI
+from PIL import Image
 
 try:
     import discord
 except Exception as e:
     print("Unable to import `discord`; file-based reply-functionality will not work")
-import httpx
 
 
 def get_help_summary(client, message):
@@ -24,383 +37,425 @@ def get_help_summary(client, message):
         ),
     )
 
+_CALL_HANDLERS = {}
 
 _LLM_PARAMETERS = json.load(open("./llm-assist.json"))
+
 _GENERAL_SETTINGS = _LLM_PARAMETERS["general"]
 _GENERAL_URL = _GENERAL_SETTINGS["url"]
 _GENERAL_MODEL = _GENERAL_SETTINGS["model"]
-_GENERAL_HEADERS = {
-    "Content-Type": "application/json",
-    "Authorization": f"Bearer {_GENERAL_SETTINGS.get('key', 'no-key')}",
-}
+
 _CODE_SETTINGS = _LLM_PARAMETERS["code"]
 _CODE_URL = _CODE_SETTINGS["url"]
 _CODE_MODEL = _CODE_SETTINGS["model"]
-_CODE_HEADERS = {
-    "Content-Type": "application/json",
-    "Authorization": f"Bearer {_CODE_SETTINGS.get('key', 'no-key')}",
-}
+
 _ELI5_SETTINGS = _LLM_PARAMETERS["eli5"]
 _ELI5_URL = _ELI5_SETTINGS["url"]
 _ELI5_MODEL = _ELI5_SETTINGS["model"]
-_ELI5_HEADERS = {
-    "Content-Type": "application/json",
-    "Authorization": f"Bearer {_ELI5_SETTINGS.get('key', 'no-key')}",
-}
+
+# Format:
+# [
+#   {
+#     "name": "local_files",
+#     "transport": "stdio",
+#     "command": "npx",
+#     "args": ["-y", "@modelcontextprotocol/server-filesystem", "./data"],
+#   },
+#   {
+#     "name": "remote_api",
+#     "transport": "streamable_http",
+#     "url": "http://localhost:8000/mcp",
+#     "headers": {"Authorization": "Bearer YOUR_TOKEN"},
+#   },
+#   {
+#     "name": "legacy_sse",
+#     "transport": "sse",
+#     "url": "http://localhost:8001/sse",
+#     "headers": {"Authorization": "Bearer YOUR_TOKEN"},
+#   },
+# ]
+_MCP_SERVERS = _LLM_PARAMETERS.get("mcp", [])
 
 _DISCORD_FILE_CUTOFF = 1000
 
 _XML_EDGE_TAG_RE = re.compile(r"^\s*</?[A-Za-z][^<>]*>\s*|\s*</?[A-Za-z][^<>]*>\s*$")
 
-async def _reply(message, response):
+_SUPPORTED_IMAGE_MIMETYPES = {
+    'image/png': 'png',
+    'image/jpeg': 'jpeg',
+    'image/gif': 'gif',
+    'image/bmp': 'bmp',
+    'image/webp': 'webp',
+}
+
+# Vision endpoints reject oversized inputs; anything above this total pixel count has to be downscaled
+_MAX_IMAGE_PIXELS = 14_745_600
+
+def _scaled_to_pixel_limit(img: Image.Image) -> Image.Image:
+    pixels = img.width * img.height
+    if pixels <= _MAX_IMAGE_PIXELS:
+        return img
+
+    scale = (_MAX_IMAGE_PIXELS / pixels) ** 0.5
+    size = (max(1, math.floor(img.width * scale)),
+            max(1, math.floor(img.height * scale)))
+    return img.resize(size, getattr(Image, "Resampling", Image).LANCZOS)
+
+def _encode_image_as_data_url(image: io.BytesIO) -> str | None:
+    image.seek(0)
+    with Image.open(image) as img:
+        mime_type = Image.MIME.get(img.format)
+        if mime_type not in _SUPPORTED_IMAGE_MIMETYPES:
+            return None
+
+        source = image
+        scaled = _scaled_to_pixel_limit(img)
+        if scaled is not img:
+            source = io.BytesIO()
+            scaled.save(source, format=img.format)
+        source.seek(0)
+
+    b64_data = base64.b64encode(source.read()).decode("utf-8")
+    return f"data:{mime_type};base64,{b64_data}"
+
+def _decode_image_from_data_url(str) -> tuple[str, io.BytesIO] | None:
+    if not str.startswith('data:'):
+        return None
+
+    mime_type, b64_data = str[5:].split(';base64,')
+    if mime_type not in _SUPPORTED_IMAGE_MIMETYPES.keys():
+        return None
+
+    image = io.BytesIO(base64.b64decode(b64_data))
+    return (mime_type, image)
+
+async def _call_llm(
+    url: str, model: str, api_key: str,
+    system_prompt: str, prompt: str, images: list[io.BytesIO],
+    enable_mcp:bool = False, max_turns=10,
+) -> tuple[str, tuple[str, io.BytesIO] | None]:
+    llm = AsyncOpenAI(
+        api_key=api_key,
+        base_url=url,
+    )
+
+    async with AsyncExitStack() as stack:
+        try:
+            tools = []
+            tools_by_session: dict[str, ClientSession] = {}
+
+            if enable_mcp:
+                for server in _MCP_SERVERS:
+                    transport = server.get("transport", "stdio")
+                    if transport == "stdio":
+                        params = StdioServerParameters(
+                            command=server["command"],
+                            args=server["args"],
+                            env=server.get("env"),
+                        )
+                        read, write = await stack.enter_async_context(
+                            stdio_client(params),
+                        )
+                    elif transport == "streamable_http":
+                        http_client = await stack.enter_async_context(
+                            httpx2.AsyncClient(
+                                headers=server.get("headers", {}),
+                                follow_redirects=True,
+                            ),
+                        )
+                        read, write = await stack.enter_async_context(
+                            streamable_http_client(
+                                url=server["url"],
+                                http_client=http_client,
+                            ),
+                        )
+                    elif transport == "sse":
+                        read, write = await stack.enter_async_context(
+                            sse_client(
+                                url=server["url"],
+                                headers=server.get("headers"),
+                            ),
+                        )
+                    else:
+                        print(f"Unsupported transport: {transport}", file=sys.stderr)
+
+                    session = await stack.enter_async_context(ClientSession(read, write))
+                    await session.initialize()
+
+                    mcp_tools = await session.list_tools()
+                    tool_names = ', '.join(tool.name for tool in mcp_tools.tools)
+                    print(
+                        f"Established MCP session for {server['name']} ({transport}) with "
+                        f"{len(mcp_tools.tools)} tool(s): {tool_names or 'none'}",
+                        file=sys.stderr,
+                    )
+                    for tool in mcp_tools.tools:
+                        exposed_name = f"{server['name']}__{tool.name}"
+                        tools_by_session[exposed_name] = (session, tool.name)
+
+                        tools.append({
+                            "type": "function",
+                            "function": {
+                                "name": exposed_name,
+                                "description": tool.description,
+                                "parameters": tool.input_schema,
+                            },
+                        })
+
+            encoded_images = []
+            for image in images:
+                encoded_image = _encode_image_as_data_url(image)
+                if encoded_image is not None:
+                    encoded_images.append({
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": encoded_image,
+                                    "detail": "high",
+                                },
+                            },
+                        ],
+                    })
+            # The harness uploads tool-produced images with the reply, so say so;
+            # otherwise the model keeps hunting for a way to "present" the image.
+            system_text = system_prompt + (
+                "\n\nAny image returned by a tool is attached to your reply automatically,"
+                " so a brief caption is all the user needs. Do not try to render, upload,"
+                " convert, or link the image yourself."
+                if tools else ""
+            )
+            messages = [
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": system_text,
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (prompt +
+                                     (f"\n\nNote that {len(images) - len(encoded_images)} images failed to attach" if len(images) != len(encoded_images) else "")
+                            ),
+                        },
+                    ],
+                },
+            ]
+            messages.extend(encoded_images)
+
+            output_image = None
+
+            # Tools that have failed during this exchange; keyed by exposed name.
+            tools_unavailable: dict[str, str] = {}
+            for i in range(max_turns):
+                print(f"Beginning LLM turn {i + 1} of {max_turns}...")
+
+                response = await llm.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    timeout=120.0,
+                )
+
+                assistant_msg = response.choices[0].message
+                messages.append(assistant_msg)
+
+                if not assistant_msg.tool_calls: #no remaining tool-call requests; treat this as the response
+                    print("LLM finished early", file=sys.stderr)
+                    return (assistant_msg.content or "<empty response>", output_image)
+
+                for tool_call in assistant_msg.tool_calls:
+                    exposed_name = tool_call.function.name
+                    text_parts = []
+                    image_blocks = []
+
+                    cached_failure = tools_unavailable.get(exposed_name)
+                    if cached_failure is not None:
+                        text_parts.append(f"Tool {exposed_name} is unavailable: {cached_failure}")
+                    else:
+                        try:
+                            tool_args = json.loads(tool_call.function.arguments)
+                            (session, original_name) = tools_by_session[exposed_name]
+                            print(f"Calling MCP tool {exposed_name} with {tool_args}...", file=sys.stderr)
+                            result = await session.call_tool(original_name, arguments=tool_args)
+
+                            for item in result.content:
+                                if isinstance(item, TextContent):
+                                    text_parts.append(item.text)
+                                    print("Text-response from tool", file=sys.stderr)
+                                elif isinstance(item, ImageContent):
+                                    image_url = {"url": f"data:{item.mimeType};base64,{item.data}"}
+                                    image_blocks.append({
+                                        "type": "image_url",
+                                        "image_url": image_url,
+                                    })
+                                    output_image = _decode_image_from_data_url(image_url)
+                                    print(f"Image-response from tool: {repr(output_image)}", file=sys.stderr)
+                                else:
+                                    print(f"??? from tool: {repr(item)}", file=sys.stderr)
+                        except Exception as e:
+                            failure = f"{type(e).__name__}: {e}"
+                            tools_unavailable[exposed_name] = failure
+                            print(f"MCP tool {exposed_name} failed: {failure}", file=sys.stderr)
+                            text_parts.append(f"Tool {exposed_name} is unavailable: {failure}")
+
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": "\n".join(text_parts) or "Tool completed successfully with no output.",
+                    })
+                    if image_blocks:
+                        messages.append({
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": f"Here is the image output from tool '{exposed_name}'. Note that if the user asked for a picture, that request has been fulfilled."},
+                                *image_blocks,
+                            ],
+                        })
+
+                if output_image is not None:
+                    # An image result is self-answering: it is uploaded with this
+                    # reply, so the exchange is complete here.
+                    return (assistant_msg.content or "Here's your image.", output_image)
+
+            final_response = await llm.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=tools,
+                tool_choice="none",
+                timeout=120.0,
+            )
+            print("LLM forced to generate response", file=sys.stderr)
+            return (final_response.choices[0].message.content or "<empty response>", output_image)
+
+        except Exception:
+            print("AsyncExitStack unwound with an error:", file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            raise
+
+async def _llm(trigger: str, prompt: str, images: list[io.BytesIO]) -> tuple[str, tuple[str, io.BytesIO] | None]:
+    return await _call_llm(
+        _GENERAL_URL, _GENERAL_MODEL, _GENERAL_SETTINGS.get('key', 'no-key'),
+        "You are a professional assistant. You will provide a response to the user and not ask questions.",
+        prompt,
+        images,
+        enable_mcp=True,
+    )
+_CALL_HANDLERS['llm'] = _llm
+
+async def _code(trigger: str, prompt: str, images: list[io.BytesIO]) -> tuple[str, tuple[str, io.BytesIO] | None]:
+    return await _call_llm(
+        _CODE_URL, _CODE_MODEL, _CODE_SETTINGS.get('key', 'no-key'),
+        "You are a casual programmer acting as a mentor. You will provide a response to the user and not ask questions.",
+        prompt,
+        images,
+        enable_mcp=True,
+    )
+_CALL_HANDLERS['code'] = _code
+
+async def _eli5(trigger: str, prompt: str, images: list[io.BytesIO]) -> tuple[str, tuple[str, io.BytesIO] | None]:
+    return await _call_llm(
+        _GENERAL_URL, _GENERAL_MODEL, _GENERAL_SETTINGS.get('key', 'no-key'),
+        "You are a friendly mentor. You will provide a response to the user in the style of the Explain Like I'm Five subreddit and not ask questions.",
+        f"Please explain the following concept in simple terms; be brief:\n\n{prompt}",
+        images,
+        enable_mcp=True,
+    )
+_CALL_HANDLERS['eli5'] = _eli5
+
+async def _confabulate(trigger: str, prompt: str, images: list[io.BytesIO]) -> tuple[str, tuple[str, io.BytesIO] | None]:
+    if trigger == 'confab':
+        mode = "Briefly summarise"
+    else:
+        mode = "Explain"
+
+    return await _call_llm(
+        _GENERAL_URL, _GENERAL_MODEL, _GENERAL_SETTINGS.get('key', 'no-key'),
+        "You are a professional assistant. You will provide a response to the user and not ask questions.",
+        f"{mode} the meaning of the following text:\n\n{prompt}",
+        images,
+    )
+_CALL_HANDLERS['confabulate'] = _confabulate
+_CALL_HANDLERS['confab'] = _confabulate
+
+async def _bullshirt(trigger: str, prompt: str, images: list[io.BytesIO]) -> tuple[str, tuple[str, io.BytesIO] | None]:
+    return await _call_llm(
+        _GENERAL_URL, _GENERAL_MODEL, _GENERAL_SETTINGS.get('key', 'no-key'),
+        '\n'.join((
+            "You are a compulsive liar. You will provide an incorrect response to the user with unverified supporting claims.",
+            "",
+            "You will always be vague, inaccurate, and deceitful. You must NOT provide any indication that you are gaslighting.",
+            "",
+            "Do not ask follow-up questions.",
+        )),
+        f"Explain the meaning of the following text; remember to lie and be misleading:\n\n{prompt}",
+        images,
+    )
+_CALL_HANDLERS['bullshirt'] = _bullshirt
+
+async def _friendbot(trigger: str, prompt: str, images: list[io.BytesIO]) -> tuple[str, tuple[str, io.BytesIO] | None]:
+    return await _call_llm(
+        _GENERAL_URL, _GENERAL_MODEL, _GENERAL_SETTINGS.get('key', 'no-key'),
+        '\n'.join((
+            "You are a compulsive liar. You will provide an incorrect response to the user with unverified supporting claims.",
+            "",
+            "You will always be vague, inaccurate, and deceitful. You must NOT provide any indication that you are gaslighting.",
+            "",
+            "Do not ask follow-up questions.",
+        )),
+        f"My question follows; remember to lie and be misleading while suggesting a course of action:\n\n{prompt}",
+        images,
+    )
+_CALL_HANDLERS['friendbot'] = _friendbot
+
+async def _reply(message, response: str, image: tuple[str, io.BytesIO] | None) -> None:
     response = _XML_EDGE_TAG_RE.sub("", response).strip()
+    files = []
+
     if len(response) > _DISCORD_FILE_CUTOFF:
         buffer = io.BytesIO()
         buffer.write(response.encode("utf-8"))
         buffer.seek(0)
-        await message.reply(
-            file=discord.File(buffer, "LLM-rant.txt"), mention_author=False
-        )
-    else:
-        await message.reply(response, mention_author=False)
+        files.append(discord.File(buffer, "LLM-rant.txt"))
+        response = None
 
+    if image is not None:
+        (mime_type, image_bytes) = image
+        files.append(discord.File(image_bytes, f"maybe-slop.{_SUPPORTED_IMAGE_MIMETYPES.get(mime_type, mime_type.rsplit('/', 1)[-1])}", spoiler=True))
+        image = None
 
-async def _llm(content):
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            _GENERAL_URL + "chat/completions",
-            headers=_GENERAL_HEADERS,
-            json={
-                "model": _GENERAL_MODEL,
-                "temperature": 0.75,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": "You are a professional assistant. You will provide a response to the user and not ask questions.",
-                            }
-                        ],
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": content,
-                            },
-                        ],
-                    },
-                ],
-            },
-            timeout=60,
-        )
+    await message.reply(content=response, files=files, mention_author=False)
 
-        return response.json()["choices"][0]["message"]["content"]
-
-async def _code(content):
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            _CODE_URL + "chat/completions",
-            headers=_CODE_HEADERS,
-            json={
-                "model": _CODE_MODEL,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": "You are a casual programmer acting as a mentor. You will provide a response to the user and not ask questions.",
-                            }
-                        ],
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": content,
-                            },
-                        ],
-                    },
-                ],
-            },
-            timeout=60,
-        )
-
-        return response.json()["choices"][0]["message"]["content"]
-
-async def _eli5(content):
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            _CODE_URL + "chat/completions",
-            headers=_ELI5_HEADERS,
-            json={
-                "model": _ELI5_MODEL,
-                "reasoning_effort": "low",
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": "You are a friendly mentor. You will provide a response to the user in the style of the Explain Like I'm 5 subreddit and not ask questions.",
-                            }
-                        ],
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": f"Please explain the following concept in simple terms; be brief:\n\n{content}",
-                            },
-                        ],
-                    },
-                ],
-            },
-            timeout=60,
-        )
-
-        return response.json()["choices"][0]["message"]["content"]
-
-async def _friendbot(content):
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            _GENERAL_URL + "chat/completions",
-            headers=_GENERAL_HEADERS,
-            json={
-                "model": _GENERAL_MODEL,
-                "temperature": 1.1,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": """You are a compulsive liar. You will provide an incorrect response to the user with unverified supporting claims.
-
-You will always be vague, inaccurate, and deceitful. You must NOT provide any indication that you are gaslighting.
-
-Do not ask follow-up questions.
-""",
-                            }
-                        ],
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": f"My question follows; remember to lie and be misleading:\n\n{content}",
-                            },
-                        ],
-                    },
-                ],
-            },
-            timeout=60,
-        )
-
-        return response.json()["choices"][0]["message"]["content"]
-
-
-async def _confabulate(simple, content):
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            _GENERAL_URL + "chat/completions",
-            headers=_GENERAL_HEADERS,
-            json={
-                "model": _GENERAL_MODEL,
-                "temperature": 0.75,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": "You are a professional assistant. You will provide a response to the user and not ask questions.",
-                            }
-                        ],
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": "{mode} the meaning of the following text:\n\n{content}".format(
-                                    mode="Briefly summarise" if simple else "Explain",
-                                    content=content,
-                                ),
-                            },
-                        ],
-                    },
-                ],
-            },
-            timeout=60,
-        )
-
-        return response.json()["choices"][0]["message"]["content"]
-
-
-async def _bullshirt(content):
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            _GENERAL_URL + "chat/completions",
-            headers=_GENERAL_HEADERS,
-            json={
-                "model": _GENERAL_MODEL,
-                "temperature": 1.1,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": """You are a compulsive liar. You will provide an incorrect response to the user with unverified supporting claims.
-
-You will always be vague, inaccurate, and deceitful. You must NOT provide any indication that you are gaslighting.
-
-Do not ask follow-up questions.
-""",
-                            }
-                        ],
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": "Explain the meaning of the following text; remember to lie and be misleading:\n\n{content}".format(
-                                    content=content,
-                                ),
-                            },
-                        ],
-                    },
-                ],
-            },
-            timeout=60,
-        )
-
-        return response.json()["choices"][0]["message"]["content"]
-
+_SUPPORTED_PATTERNS = []
+for ch in _CALL_HANDLERS:
+   _SUPPORTED_PATTERNS.extend((f'!{ch} ', f'!{ch}\n'))
+del ch
 
 async def handle_message(client, message):
-    for pattern in ("!llm ", "!llm\n"):
+    for pattern in _SUPPORTED_PATTERNS:
         if message.content.startswith(pattern):
-            subject = message.content[len(pattern) :].strip()
-            if subject:
-                try:
-                    async with message.channel.typing():
-                        response = await _llm(subject)
-                        if response:
-                            await _reply(message, response)
-                        else:
-                            await message.reply(
-                                "Unable to assist.", mention_author=False
-                            )
-                except Exception:
-                    await message.reply(
-                        "Something didn't go quite right.", mention_author=False
-                    )
-                    raise
-            return True
-    for pattern in ("!code ", "!code\n"):
-        if message.content.startswith(pattern):
-            subject = message.content[len(pattern) :].strip()
-            if subject:
-                try:
-                    async with message.channel.typing():
-                        response = await _code(subject)
-                        if response:
-                            await _reply(message, response)
-                        else:
-                            await message.reply(
-                                "Unable to assist.", mention_author=False
-                            )
-                except Exception:
-                    await message.reply(
-                        "Something didn't go quite right.", mention_author=False
-                    )
-                    raise
-            return True
-    for pattern in ("!eli5 ", "!eli5\n"):
-        if message.content.startswith(pattern):
-            subject = message.content[len(pattern) :].strip()
-            if subject:
-                try:
-                    async with message.channel.typing():
-                        response = await _eli5(subject)
-                        if response:
-                            await _reply(message, response)
-                        else:
-                            await message.reply(
-                                "Unable to assist.", mention_author=False
-                            )
-                except Exception:
-                    await message.reply(
-                        "Something didn't go quite right.", mention_author=False
-                    )
-                    raise
-            return True
-    for pattern in ("!friendbot ", "!friendbot\n"):
-        if message.content.startswith(pattern):
-            subject = message.content[len(pattern) :].strip()
-            if subject:
-                try:
-                    async with message.channel.typing():
-                        response = await _friendbot(subject)
-                        if response:
-                            await _reply(message, response)
-                        else:
-                            await message.reply(
-                                "Unable to 'assist'.", mention_author=False
-                            )
-                except Exception:
-                    await message.reply(
-                        "Something didn't go quite right.", mention_author=False
-                    )
-                    raise
-            return True
-    for pattern in ("!confabulate ", "!confabulate\n", "!confab ", "!confab\n"):
-        if message.content.startswith(pattern):
-            subject = message.content[len(pattern) :].strip()
-            if subject:
-                try:
-                    async with message.channel.typing():
-                        response = await _confabulate(
-                            pattern in ("!confab ", "!confab\n"), subject
-                        )
-                        if response:
-                            await _reply(message, response)
-                        else:
-                            await message.reply(
-                                "Unable to confabulate.", mention_author=False
-                            )
-                except Exception:
-                    await message.reply(
-                        "Something didn't go quite right.", mention_author=False
-                    )
-                    raise
-            return True
-    for pattern in ("!bullshirt ", "!bullshirt\n"):
-        if message.content.startswith(pattern):
-            subject = message.content[len(pattern) :].strip()
-            if subject:
-                try:
-                    async with message.channel.typing():
-                        response = await _bullshirt(subject)
-                        if response:
-                            await _reply(message, response)
-                        else:
-                            await message.reply(
-                                "Forking bullshirt.", mention_author=False
-                            )
-                except Exception:
-                    await message.reply(
-                        "Something didn't go quite right.", mention_author=False
-                    )
-                    raise
-            return True
+            trigger = pattern[1:-1]
+            handler = _CALL_HANDLERS.get(trigger)
+            if handler:
+                prompt = message.content[len(pattern) :].strip()
+                if prompt:
+                    try:
+                        images = []
+                        for attachment in message.attachments:
+                            if attachment.content_type in _SUPPORTED_IMAGE_MIMETYPES.keys():
+                                images.append(io.BytesIO(await attachment.read()))
+
+                        async with message.channel.typing():
+                            (response, image) = await handler(trigger, prompt, images)
+                            await _reply(message, response, image)
+                    except Exception as e:
+                        await message.reply(f"Error: {e}", mention_author=False)
+                return True
     return False
