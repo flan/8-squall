@@ -3,18 +3,17 @@ import base64
 from contextlib import AsyncExitStack
 import io
 import json
-import math
 import re
 import sys
 import traceback
 
-from mcp import ClientSession, StdioServerParameters
 import httpx2
+from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import TextContent, ImageContent
-from openai import AsyncOpenAI
+import openai
 from PIL import Image
 
 try:
@@ -99,17 +98,16 @@ def _error_summary(exc: BaseException) -> str:
         return "; ".join(_error_summary(sub) for sub in root.exceptions)
     return str(root) or type(root).__name__
 
-# Vision endpoints reject oversized inputs; anything above this total pixel count has to be downscaled
-_MAX_IMAGE_PIXELS = 14_745_600
+# Vision endpoints reject oversized inputs; anything with an edge larger than this need to be downscaled
+_MAX_IMAGE_PIXEL_EDGE = 3840
 
 def _scaled_to_pixel_limit(img: Image.Image) -> Image.Image:
-    pixels = img.width * img.height
-    if pixels <= _MAX_IMAGE_PIXELS:
+    if img.width <= _MAX_IMAGE_PIXEL_EDGE and img.height <= _MAX_IMAGE_PIXEL_EDGE:
         return img
 
-    scale = (_MAX_IMAGE_PIXELS / pixels) ** 0.5
-    size = (max(1, math.floor(img.width * scale)),
-            max(1, math.floor(img.height * scale)))
+    scale = min(1, _MAX_IMAGE_PIXEL_EDGE / max(img.width, img.height))
+    size = (round(img.width * scale),
+            round(img.height * scale))
     return img.resize(size, getattr(Image, "Resampling", Image).LANCZOS)
 
 def _encode_image_as_data_url(image: io.BytesIO) -> str | None:
@@ -145,9 +143,11 @@ async def _call_llm(
     system_prompt: str, prompt: str, images: list[io.BytesIO],
     enable_mcp:bool = False, max_turns=10,
 ) -> tuple[str, tuple[str, io.BytesIO] | None]:
-    llm = AsyncOpenAI(
+    llm = openai.AsyncOpenAI(
         api_key=api_key,
         base_url=url,
+        max_retries=0,
+        timeout=openai.Timeout(connect=5.0, read=120.0, write=30.0, pool=10.0),
     )
 
     async with AsyncExitStack() as stack:
@@ -272,7 +272,6 @@ async def _call_llm(
                     model=model,
                     messages=messages,
                     tools=tools,
-                    timeout=120.0,
                 )
 
                 assistant_msg = response.choices[0].message
@@ -342,7 +341,6 @@ async def _call_llm(
                 messages=messages,
                 tools=tools,
                 tool_choice="none",
-                timeout=120.0,
             )
             print("LLM forced to generate response", file=sys.stderr)
             return (final_response.choices[0].message.content or "<empty response>", output_image)
