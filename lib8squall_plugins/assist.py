@@ -362,7 +362,7 @@ _CALL_HANDLERS['code'] = _code
 
 async def _eli5(trigger: str, prompt: str, images: list[io.BytesIO]) -> tuple[str, tuple[str, io.BytesIO] | None]:
     return await _call_llm(
-        _GENERAL_URL, _GENERAL_MODEL, _GENERAL_SETTINGS.get('key', 'no-key'),
+        _ELI5_URL, _ELI5_MODEL, _ELI5_SETTINGS.get('key', 'no-key'),
         "You are a friendly mentor. You will provide a response to the user in the style of the Explain Like I'm Five subreddit and not ask questions.",
         f"Please explain the following concept in simple terms; be brief:\n\n{prompt}",
         images,
