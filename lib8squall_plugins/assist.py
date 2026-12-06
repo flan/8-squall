@@ -88,6 +88,17 @@ _SUPPORTED_IMAGE_MIMETYPES = {
     'image/webp': 'webp',
 }
 
+def _unwrap_error(exc: BaseException) -> BaseException:
+    while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    return exc
+
+def _error_summary(exc: BaseException) -> str:
+    root = _unwrap_error(exc)
+    if isinstance(root, BaseExceptionGroup):
+        return "; ".join(_error_summary(sub) for sub in root.exceptions)
+    return str(root) or type(root).__name__
+
 # Vision endpoints reject oversized inputs; anything above this total pixel count has to be downscaled
 _MAX_IMAGE_PIXELS = 14_745_600
 
@@ -301,7 +312,8 @@ async def _call_llm(
                                 else:
                                     print(f"??? from tool: {repr(item)}", file=sys.stderr)
                         except Exception as e:
-                            failure = f"{type(e).__name__}: {e}"
+                            root = _unwrap_error(e)
+                            failure = f"{type(root).__name__}: {root}"
                             tools_unavailable[exposed_name] = failure
                             print(f"MCP tool {exposed_name} failed: {failure}", file=sys.stderr)
                             text_parts.append(f"Tool {exposed_name} is unavailable: {failure}")
@@ -456,6 +468,6 @@ async def handle_message(client, message):
                             (response, image) = await handler(trigger, prompt, images)
                             await _reply(message, response, image)
                     except Exception as e:
-                        await message.reply(f"Error: {e}", mention_author=False)
+                        await message.reply(f"Error: {_error_summary(e)}", mention_author=False)
                 return True
     return False
