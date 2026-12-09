@@ -59,12 +59,14 @@ _ELI5_MODEL = _ELI5_SETTINGS["model"]
 #     "transport": "stdio",
 #     "command": "npx",
 #     "args": ["-y", "@modelcontextprotocol/server-filesystem", "./data"],
+#     "allowedTools": ["read_file", "list_directory"],
 #   },
 #   {
 #     "name": "remote_api",
 #     "transport": "streamable_http",
 #     "url": "http://localhost:8000/mcp",
 #     "headers": {"Authorization": "Bearer YOUR_TOKEN"},
+#     "allowedTools": ["fetch", "search"],
 #   },
 #   {
 #     "name": "legacy_sse",
@@ -261,13 +263,24 @@ async def _call_llm(
                     await session.initialize()
 
                     mcp_tools = await session.list_tools()
-                    tool_names = ', '.join(tool.name for tool in mcp_tools.tools)
+                    allowed = server.get("allowedTools")
+                    filtered_tools = [
+                        t for t in mcp_tools.tools
+                        if allowed is None or t.name in allowed
+                    ]
+                    tool_names = ', '.join(t.name for t in mcp_tools.tools)
+                    kept_names = ', '.join(t.name for t in filtered_tools)
                     print(
                         f"Established MCP session for {server['name']} ({transport}) with "
                         f"{len(mcp_tools.tools)} tool(s): {tool_names or 'none'}",
                         file=sys.stderr,
                     )
-                    for tool in mcp_tools.tools:
+                    if allowed is not None:
+                        print(
+                            f"  allow-listed {len(filtered_tools)} of {len(mcp_tools.tools)}: {kept_names or 'none'}",
+                            file=sys.stderr,
+                        )
+                    for tool in filtered_tools:
                         exposed_name = f"{server['name']}__{tool.name}"
                         tools_by_session[exposed_name] = (session, tool.name)
 
